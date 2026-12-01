@@ -1,8 +1,8 @@
 # stream-manager
 
-Native Rust/iced app for preparing upcoming livestreams and publishing their
-metadata from one centralized UI. Metadata/UI MVP; live per-destination video
-masking is a deferred, explicitly designed phase (see `docs/adr-live-masking.md`).
+Native Rust/iced app for drafting livestream metadata. The Metadata/UI MVP
+records approvals but doesn't publish through provider APIs. Masking is deferred:
+[`docs/adr-live-masking.md`](docs/adr-live-masking.md) (ADR-001).
 
 Not an OBS replacement. InstantClone keeps ingest/forwarding and stream keys;
 Canix/Home Manager/agenix keep installation and credential provisioning.
@@ -10,11 +10,10 @@ Canix/Home Manager/agenix keep installation and credential provisioning.
 UI design source: `design/stream-manager.op` (OpenPencil) plus
 replayable `design/p*.js` scripts (p6 = Chat).
 
-Chat is a private operator console: one merged feed over the selected
-destinations with per-source replies, health, and capability-gated
-moderation. No viewer-message relay, no chat overlay on video, no
-masking-pipeline coupling. See `docs/chat-capabilities.md` (per-provider
-matrix) and `docs/chat-handoff.md` (operator setup + blocked work).
+Private Chat merges selected feeds with per-source replies, health and
+moderation. No viewer relay, video overlay or masking coupling.
+See [`docs/chat-capabilities.md`](docs/chat-capabilities.md) for provider limits
+and [`docs/chat-handoff.md`](docs/chat-handoff.md) for live setup.
 
 ## Launch
 
@@ -33,25 +32,25 @@ cargo fmt --all -- --check
 nix flake check --no-update-lock-file
 ```
 
+CI runs Cargo tests and Clippy with `--all-features`.
+
 ## Account onboarding (operator, no production action here)
 
-1. Provision ingest via existing InstantClone flow (`canix secret instantclone …`).
-   Transport declaration ≠ metadata authorization; the Destinations tab shows both.
-2. Register one OAuth app per provider (Twitch, Google, Kick) with the
-   loopback redirect (default `http://127.0.0.1:8912/callback`); put the
-   public client ids in `services.stream-manager.chat.*ClientId`.
-3. Provision the 32-byte runtime key file and reference it via
-   `services.stream-manager.tokenKeyPath` (locked state until then — never
-   plaintext fallback). Kick also needs its app secret in an
-   agenix-provisioned file (`chat.kickClientSecretPath`).
-4. Connect each account in the Chat tab (read-only first; add send scope
-   only for sending). Rumble needs only its API-URL file
-   (`chat.rumbleApiUrlPath`); Kick live chat needs the relay
-   (`chat.kickRelayUrl`, or it shows Relay required).
-5. Review → apply per destination. Retries touch failed actions only;
-   ambiguous outcomes reconcile before any retry.
-   Rumble is manual-first: copy rendered text, open dashboard, paste back the
-   public URL, record completion.
+1. Provision ingest (`canix secret instantclone …`). Destinations shows
+   transport and metadata authorization separately.
+2. Register Twitch, Google and Kick OAuth apps with a loopback redirect
+   (default `http://127.0.0.1:8912/callback`). Set `services.stream-manager.chat.*ClientId`.
+3. Set `services.stream-manager.tokenKeyPath` to a 32-byte key file.
+   Without it, the store stays locked, not plaintext. Provision Kick's app secret via agenix
+   (`chat.kickClientSecretPath`).
+4. Connect each account in the Chat tab (separate from metadata publishing; start
+   read-only and add send scope only if needed). Rumble needs only its API-URL
+   file (`chat.rumbleApiUrlPath`). Kick receive needs `chat.kickRelayUrl` and
+   `chat.kickRelayBearerPath`; without relay access it shows Relay required.
+5. Review → apply per destination: Apply currently records the approved review,
+   queues manual Rumble work, and blocks API destinations until provider metadata
+   APIs are wired. For Rumble, copy rendered text from History, paste the public
+   URL back, and record completion. Retry failed actions only; reconcile ambiguity first.
 
 Kick relay (opt-in, never auto-deployed):
 
@@ -59,94 +58,52 @@ Kick relay (opt-in, never auto-deployed):
 kick-chat-relay --listen 127.0.0.1:8913 --public-key PATH --bearer PATH --channels PATH
 ```
 
-Serve it behind your own TLS reverse proxy, register the public URL in the
-Kick developer portal, and point `chat.kickRelayUrl` at the proxy. There is
-a disabled-by-default NixOS module (`nixosModules.kick-chat-relay`).
+Put it behind a TLS proxy, register the public URL in Kick's developer
+portal and set `chat.kickRelayUrl` to the proxy.
+`nixosModules.kick-chat-relay` is disabled by default.
 
-## Status (verified 2026-09-16; review rounds 1–8, deployment slices 1–5)
+## Current status
 
-- Implemented: persisted SQLite editing with atomic revision-guarded saves
-  (plan + destinations commit together; stale writers get an explicit
-  conflict, edits kept; follow-up saves converge on the persisted
-  revision; creations serialize behind saves); epoch-tagged loads
-  (results and failures ignored after demo switches/navigation);
-  execution admission rechecks the persisted plan revision; approvals
-  bound to edit generation + database epoch; immutable review snapshots
-  through one central gate; CTA presets only from a fresh error-free
-  review.
-- Chat workspace (`crates/chat` + `src/ui/chat.rs`): normalized events,
-  single coordinator (5,000-message + byte-bounded buffer with full
-  allocation accounting, dedupe by provider/room/id behind
-  insertion-ordered guards, tombstones, gaps, per-source drafts, reply
-  binding, broadcaster-authored multi-target with preview), one send
-  admission gate (cancel/logout/disconnect/rebind/session-reset cancel
-  tickets; pre-dispatch checks plus mid-flight annotation; unified
-  refresh with rotation persistence), documented adapters for all four
-  providers (Twitch Helix-managed EventSub + keepalive + reconnect URL +
-  Helix verdicts, YouTube liveChatId resolution with explicit selection +
-  auth-aware polling + paid/member/deleted/ended handling, Kick official
-  payload + envelope relay + per-source channel filter + typed
-  send/delete, Rumble read-only occurrence-aware polling with stream
-  selection), AES-256-GCM runtime token store (process-wide lock, unique
-  temp files, fsync, validated keys) with locked state, native OAuth
-  (PKCE, state validation, loopback callback, scope verification),
-  capability-gated send/delete/ban-timeout, deterministic offline demo.
-- Locally verified: 184 tests (incl. all of the above plus atomic
-  claims across connections, rotation tombstoning with memory mirror,
-  seed-once stickiness, lock exclusivity with release-on-drop,
-  tombstone expiry rejection, persist-failure advisories on returned
-  and cached receipts, legacy repair migration, unknown-preservation
-  in rotation, mock-HTTP action lifecycle: confirmed/unknown repeats
-  with exact request counts, stale-room/boot and cancel-before
-  zero-request proofs, command-path cancel-after-dispatch verdict
-  preservation, unified moderation delete lifecycle, canonical
-  connect binding (unbound/foreign/mismatched rejections +
-  server-resolved room), strict provider-id import rejection,
-  leak-free ban abort, evidence-based reconcile flow, future-cursor
-   resync, stale-room ingest drops, control backpressure, restart-safe
-  DB-first reconcile with row-carried authorization, v7→v8 upgrade
-  with context backfill, eviction-without-tombstones,
-  topology-serialized lifecycle with race-abort connects,
-  identity-change rebinds, server-resolved Rumble rooms, pre-dispatch
-  delete preparation, room-bound settlement, panicking-worker
-  observation with `Ended` preservation), Clippy `-D warnings`,
-  rustfmt, Nix flake check (eval via explicit path ref — new files
-  unstaged by policy, including the enabled server-module
-  evaluation), all binaries link, relay + server loopback smokes
-  (lock anchor, second-boot refusal while live, terminal
-  persistence, auth, denials, concurrent duplicates → one action,
-  payload-reuse rejection, account upsert/dup, resync),
-  virtual-display launch without panic (software rendering), software
-  sample encode.
-- Central service (`crates/server` + `nixosModules.stream-manager-server`,
-  disabled by default): versioned (v2) idempotent protocol keyed by
-  (operator, request id) with SHA-256 payload digests, atomic
-  reservation claims, per-operator roles (Can admin / Dejana
-  operator), canonical SQLite accounts managed through admin commands
-  (transactional one-time seed, no reseed; identity changes revoke
-  live sessions), scope-derived session
-  capabilities, durable dispatch markers with restart recovery to
-  outcome-unknown, tombstone expiry for evicted ids (reuse rejected,
-  never rerun; retained without count cap), queued→dispatched→settled
-  gate lifecycle shared by sends and moderation through one shared
-  prepare→dispatch→fire→settle path, expected-boot + expected-room
-  generation binding on mutations, completed repeats returning the
-  original receipt, evidence-based reconcile for unknowns (durable
-  row moves first, restart-safe, never a replay), topology-serialized
-  source/account lifecycle with revalidating installs, supervised
-  workers, surfaced durability
-  failures on returned and cached receipts, lifetime kernel lock on a
-  persistent anchor (crash cannot stale it), server-owned admission
-  reusing coordinator/gate/adapters, verified token import, logout
-  with revoke + forget. Desktop client cutover is still open — see
-  `docs/deployment.md` for the full rollout plan and blockers.
-- Load honesty: the 6,000-event probe is an unpaced coordinator loop
-  (no pacing, rendering, or RSS measurement) — a paced 60-second UI
-  workload is still open (see `docs/chat-handoff.md`).
-- Provider-verified: none — no credentials collected, no production calls.
-  HTTP behavior is covered by mock-server contracts only.
-- Read-only here: Rumble send/moderation (no verified endpoint).
-- Deferred: live provider verification, YouTube gRPC streamList wiring,
-  YouTube bans, Kick cross-channel sends and ban/timeout endpoints, live
-  masking (ADR acceptance gates unmet), desktop screenshots (no tooling
-  on this host), `.op` design update (p6 replay script only).
+- **Metadata.** SQLite saves plans and destinations together and rejects stale
+  revisions without losing edits. Saves are single-writer: a save in flight
+  queues one follow-up to converge on the persisted revision, creates wait, and
+  errors never auto-retry. Epoch tags discard stale loads and errors after demo
+  switches/navigation. Apply rechecks the persisted plan revision and builds
+  immutable review snapshots through one central gate, binding approvals to edit
+  generation and database epoch. CTA presets require a fresh, error-free review.
+- **Chat** (`crates/chat` + `src/ui/chat.rs`). The coordinator caps the buffer
+  at 5,000 timeline entries or 8 MiB of accounted timeline data, including
+  controls. It dedupes by provider/room/id and tracks tombstones, gaps,
+  per-source drafts, reply targets and broadcaster-authored multi-target
+  messages with preview. The cancel/logout/disconnect/rebind/session-reset paths
+  invalidate tickets. The gate rechecks before dispatch and annotates mid-flight
+  outcomes. OAuth uses PKCE, state checks and loopback; AES-256-GCM protects
+  stored tokens. Scopes gate send/delete/ban-timeout. The demo is deterministic.
+- **Providers.** Twitch uses Helix-managed EventSub and provider send verdicts.
+  YouTube resolves the selected live chat and handles paid/member/deleted/ended
+  events. Kick filters relay envelopes by channel and supports typed send/delete.
+  Rumble polls read-only; no send/moderation. No credentials were collected and
+  no live provider calls have been verified.
+- **Central service** (`crates/server`, `nixosModules.stream-manager-server`).
+  Disabled by default, it reuses the coordinator/gate/adapters with configured
+  per-operator roles. V2 uses SHA-256 payload digests for idempotency.
+  SQLite stores accounts and receipts; the server supervises the source/account
+  lifecycle. Logout forgets credentials and attempts revocation only for
+  supported providers with usable tokens, excluding Kick. Clients remain
+  standalone; see [`docs/deployment.md`](docs/deployment.md) for rollout gates.
+- **Offload.** The separate `crates/offload` crate and packaged OBS dock handle
+  an SRT-to-FFmpeg landscape/portrait workflow. This is independent of Chat and
+  does not implement ADR-001.
+
+Workspace tests use mock HTTP to cover confirmed/unknown repeats and request
+counts, stale-room/boot rejection, both cancel windows,
+unbound/foreign/mismatched account rejection, account upsert/dup, durable
+recovery, and worker exit handling that preserves `Ended`. Flake checks include
+the enabled server-module evaluation, and CI is configured to run formatting,
+Nix checks, workspace tests, and Clippy at `-D warnings`.
+
+The 6,000-event probe was an unpaced coordinator loop without rendering or RSS
+measurement. A paced 60-second UI workload is still open. Also pending: live
+provider checks, YouTube gRPC streamList and bans, Kick cross-channel sends and
+ban/timeout, real-display screenshots, the Chat `.op` update, and live masking
+(ADR acceptance gates unmet).
