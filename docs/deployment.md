@@ -40,8 +40,10 @@ read-only pilot or local-subscription fallback when Nomad is down. See
   creates the intent and ticket under one lock. The queued→dispatched→settled
   gate uses prepare→dispatch→fire→settle for send/delete/ban. Prepare deletes
   and resolve ban targets before dispatch; lookup failures reject. Cancel
-  before dispatch prevents mutation; after dispatch it preserves the verdict
-  with a cancel/move warning on intents, events, AND receipts.
+  before dispatch prevents mutation (`Accepted` with no warning); after
+  dispatch the cancel receipt still returns `Accepted` with a warning, while
+  the original action keeps its eventual verdict (with a cancel/move warning
+  on intents, events, and receipts).
   Intent events track delete/ban through settlement; aborts link to their rejection receipt.
 - Operator and request ID plus a payload digest guard repeats (reusing a
   request ID with a different payload rejects). In-flight repeats report
@@ -146,20 +148,22 @@ Clients (Home Manager per user/host):
 ```nix
 services.stream-manager = {
   enable = true;
-  chat.serverUrl = "http://<nomad-lan-or-vpn>:8921";
+  chat.serverUrl = "https://<approved-private-proxy>";
   chat.serverTokenPath = "<client bearer file, e.g. agenix path>";
 };
 ```
 
-Nomad binds `127.0.0.1:8921` here. Use an approved private proxy, tunnel or
-protected bind for remote clients, not bearer tokens over raw cross-host HTTP.
+Nomad binds `127.0.0.1:8921` here (no built-in TLS). Point remote clients at an
+HTTPS private proxy, or reserve plain HTTP for a local loopback tunnel endpoint;
+never send bearer tokens over raw cross-host HTTP.
 
 Secrets (agenix, per consumer): runtime token key (Nomad only),
 Kick app secret (Nomad only), per-client bearer tokens (each client),
-Rumble API URL + relay bearer (Nomad only). Run
-`stream-manager-server --gen-token` per configured operator (or per client if
-distinct tokens are configured). It prints the plaintext token and its hash;
-store only hashes in Nix.
+Rumble API URL + relay bearer (Nomad only). The server matches one hash per
+operator entry, so independent client revocation requires a separate operator
+entry and token per client (clients sharing an entry are revoked together). Run
+`stream-manager-server --gen-token` for each entry; it prints the plaintext
+token and its hash—store only hashes in Nix.
 
 ## Rollout order
 

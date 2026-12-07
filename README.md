@@ -49,8 +49,9 @@ CI runs Cargo tests and Clippy with `--all-features`.
    `chat.kickRelayBearerPath`; without relay access it shows Relay required.
 5. Review → apply per destination: Apply currently records the approved review,
    queues manual Rumble work, and blocks API destinations until provider metadata
-   APIs are wired. For Rumble, copy rendered text from History, paste the public
-   URL back, and record completion. Retry failed actions only; reconcile ambiguity first.
+   APIs are wired. For Rumble, copy rendered text from History, apply it in the
+   Rumble dashboard, paste the public URL back, and record completion. Retry
+   failed actions only; reconcile ambiguity first.
 
 Kick relay (opt-in, never auto-deployed):
 
