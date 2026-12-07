@@ -40,7 +40,9 @@ live checks, and [`docs/deployment.md`](deployment.md) for rollout and acceptanc
   quota/rate-limit backoff, and one poll loop per broadcast (no broad searches
   or aggressive polling). See [gRPC](https://developers.google.com/youtube/v3/live/streaming-live-chat)
   and [REST](https://developers.google.com/youtube/v3/live/docs/liveChatMessages/list).
-  `liveBroadcasts.list(mine=true, broadcastStatus=active)` resolves `liveChatId`.
+  `liveBroadcasts.list(mine=true, broadcastStatus=active)` currently attempts
+  to resolve `liveChatId` (known compatibility issue: Google's API requires
+  exactly one filter parameter rather than both together).
   An explicit plan broadcast ID wins; an absent selection errors instead of
   falling back, and a channel or video ID is never substituted. No active
   broadcast enters an explicit offline state instead of polling.
@@ -53,9 +55,10 @@ live checks, and [`docs/deployment.md`](deployment.md) for rollout and acceptanc
 - **Events.** Paid/member events include `superChatEvent`, `superStickerEvent`,
   gifts and new sponsors. `messageDeletedEvent` tombstones; `chatEndedEvent`
   ends the source.
-- **Auth.** Read / +send / +mod are UI tiers (moderation scopes are requested
-  explicitly, never implied): Google uses readonly for read and
-  `youtube.force-ssl` for both sending/moderation. Use one space-delimited
+- **Auth.** Read / +send / +mod are UI choices, but Google uses readonly for
+  read and `youtube.force-ssl` for both sending and moderation (there is no
+  send-only OAuth grant: `+send` requests `youtube.force-ssl`, and both desktop
+  and server derive moderation capability from that grant). Use one space-delimited
   `scope` parameter (RFC 6749). Verify identity with `channels.list(mine)`
   and record grants from `oauth2/v3/tokeninfo` (never assumed).
 
@@ -65,7 +68,9 @@ live checks, and [`docs/deployment.md`](deployment.md) for rollout and acceptanc
   `kick-chat-relay`. The relay verifies the base64 signature over the raw body
   (`messageId.timestamp.rawBody`) using RSA PKCS#1 v1.5 + SHA-256 (never HMAC)
   against Kick's published public key (also fetchable from `/public/v1/public-key`).
-  The authenticated stream carries reserialized JSON and verified `Kick-Event-Type`.
+  The authenticated stream carries reserialized JSON and the `Kick-Event-Type`
+  header forwarded from the signature-checked request (the signature covers the
+  ID, timestamp, and raw body, not `Kick-Event-Type`).
   Clients parse numeric IDs, `replies_to` and badges, dropping other channels on
   a shared stream with one visible gap rather than mislabeling. Without relay
   access the source shows `Relay required`, while everything else keeps working.

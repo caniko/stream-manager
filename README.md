@@ -73,8 +73,9 @@ portal and set `chat.kickRelayUrl` to the proxy.
   immutable review snapshots through one central gate, binding approvals to edit
   generation and database epoch. CTA presets require a fresh, error-free review.
 - **Chat** (`crates/chat` + `src/ui/chat.rs`). The coordinator caps the buffer
-  at 5,000 timeline entries or 8 MiB of accounted timeline data, including
-  controls. It dedupes by provider/room/id and tracks tombstones, gaps,
+  at 5,000 timeline entries or 8 MiB of accounted timeline data by default
+  (overridable in desktop configuration), including controls. It dedupes by
+  provider/room/id and tracks tombstones, gaps,
   per-source drafts, reply targets and broadcaster-authored multi-target
   messages with preview. The cancel/logout/disconnect/rebind/session-reset paths
   invalidate tickets. The gate rechecks before dispatch and annotates mid-flight
