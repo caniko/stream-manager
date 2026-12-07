@@ -1,161 +1,117 @@
 # Deployment runbook: central service on Nomad, clients on Murph/Atlas/Nomad
 
-Agreed topology: Nomad owns provider connections, tokens, shared chat
-state, and action admission. Murph, Atlas, and Nomad run native
-clients. Can administers (accounts, clients, permissions); Dejana
-operates assigned channels (read/send/moderate, no account
-administration). Full original scope ships before deployment; no
-read-only pilot, no local-subscription fallback when Nomad is down.
+Agreed topology (not yet deployed): Nomad owns provider connections, tokens,
+shared chat state and action admission; Murph/Atlas/Nomad run clients. Can
+administers; Dejana can read/send/moderate assigned channels but can't
+administer accounts. Full original Chat scope ships before deployment; no
+read-only pilot or local-subscription fallback when Nomad is down. See
+[`docs/chat-capabilities.md`](chat-capabilities.md) and
+[`docs/chat-handoff.md`](chat-handoff.md).
 
 ## What exists in this checkout
 
-- `stream-manager-server` binary + `stream-manager-server` library:
-  versioned v1 protocol (idempotent commands, cursor-ordered events,
-  snapshot+gap resync), per-operator bearer auth with channel-scoped
-  roles, single-writer admission reusing the chat coordinator/gate,
-  encrypted server-side token store, verified token import, logout
-  with revoke + forget.
-- `nixosModules.stream-manager-server` (disabled by default):
-  DynamicUser, state directory, systemd credentials for every secret
-  file, no firewall ports, no subscriptions registered by itself.
+- `stream-manager-server` binary and library: v2 wire protocol under `/v1/`
+  HTTP paths (idempotent commands, cursor-ordered events, snapshot+gap resync),
+  channel-scoped bearer auth, shared chat coordinator/gate. The server encrypts
+  tokens and verifies imports. Logout forgets credentials and attempts supported
+  revocation with a usable token.
+- `nixosModules.stream-manager-server`: disabled by default; DynamicUser,
+  state directory, systemd credentials for every secret file, and an
+  enabled-module evaluation check. No firewall changes or automatic subscriptions.
 - `nixosModules.kick-chat-relay` with the same credential treatment.
-- Home Manager client settings (`chat.serverUrl`, `chat.serverTokenPath`)
-  consumed by the Chat tab's Check server action.
-- `packages.stream-manager-server` output for Atlas builds.
+- Home Manager exposes `chat.serverUrl` and `chat.serverTokenPath`. The app
+  parses both settings, but Check server only calls unauthenticated `/health`.
+- Per-system `packages.stream-manager-server` output (`.#stream-manager-server`).
 
-## Slice 8 progress (durable ownership + lifecycle atomicity, this checkout)
+## Server architecture and invariants
 
-- Receipts v8 carry provider/channel authorization context; `reconcile`
-  moves the durable row first (transactional unknown→terminal) and
-  publishes afterwards, so post-restart and concurrent attestations
-  stay consistent. Memory eviction drops without tombstoning; the
-  database stays authoritative for repeats.
-- Topology lock (`acct-op → topo → key → state` everywhere): account
-  refresh/import/logout/upsert/remove serialize per account; connects
-  install under revalidation (room, binding, current session) with the
-  lock held across install + worker registration — disconnects during
-  lookups abort instead of resurrecting stale loops/credentials.
-- Source-id replacement requires read rights on the old channel and
-  advances the room; Rumble selectors cannot name another channel and
-  rooms derive from the permitted channel.
-- Deletes prepare fully before dispatch; confirmations apply only to
-  the admitted room. Workers report clean exits and panics via
-  `WorkerExited`, preserving terminal `Ended` states.
-- Verified: restart reconcile, eviction behavior, race-abort connects,
-  identity-change rebinds, mid-flight rebind settlement, panic/Ended
-  worker supervision.
+### Protocol and admission
 
-## Slice 7 progress (canonical admission + mutation boundary, earlier)
+- The server filters snapshots/events and authorizes
+  connect/disconnect/cancel/send/moderation/reconcile. Mutations echo
+  `expected_boot` and `expected_room` from the approved snapshot. Stale
+  boot or room rejects before network I/O. Connect requires a same-provider
+  account whose channel matches (Rumble excepted, no OAuth account); the server
+  resolves rooms/broadcast IDs instead of trusting client fields. Import and
+  refresh require the verified user ID to equal the account channel ID (a
+  matching display name with a different ID rejects as foreign). Session
+  capabilities derive from scopes.
+- `plan_mutation` checks permission, capability, boot, room and session and
+  creates the intent and ticket under one lock. The queued→dispatched→settled
+  gate uses prepare→dispatch→fire→settle for send/delete/ban. Prepare deletes
+  and resolve ban targets before dispatch; lookup failures reject. Cancel
+  before dispatch prevents mutation (`Accepted` with no warning); after
+  dispatch the cancel receipt still returns `Accepted` with a warning, while
+  the original action keeps its eventual verdict (with a cancel/move warning
+  on intents, events, and receipts).
+  Intent events track delete/ban through settlement; aborts link to their rejection receipt.
+- Operator and request ID plus a payload digest guard repeats (reusing a
+  request ID with a different payload rejects). In-flight repeats report
+  `Duplicate`; finished repeats (including unknown and reconciled) return the
+  authoritative receipt without replay. Unknown stays unknown end to end
+  (receipt, row, repeat) until reconciled. Mock HTTP tests count zero or one
+  provider mutation across confirmed/unknown repeats and both cancel windows.
 
-- Protocol v2: snapshots publish a per-boot id; mutations echo
-  `expected_boot` + `expected_room`. Approvals never cross a restart
-  or a rebind (both reject before any network, with zero-request
-  proofs).
-- Canonical connect binding: sources must name an existing
-  same-provider account whose channel matches (Rumble excepted, no
-  OAuth account); rooms/broadcast ids resolve from provider lookups
-  (mock-routable bases), never from client fields.
-- Exact provider ids: refresh and import require the verified user id
-  to equal the account channel id — a matching display name with a
-  different id rejects as foreign. Account upserts that change
-  identity, removals, and logouts all invalidate live sessions/eras;
-  upserts park bound sources offline.
-- One atomic admission (`plan_mutation`): permission, capability,
-  boot, room, session, intent, and ticket under a single lock — no
-  rebind gap. One shared settle path for send/delete/ban with
-  mid-flight annotation on intents, events, AND receipts (confirmed
-  receipts carry the cancel/move warning; aborts resolve intents and
-  link the rejection receipt to the intent, never leak pending).
-- Dispatch immediately precedes the single mutating request
-  (prepare→dispatch→fire split); ban user-lookup transport errors
-  resolve rejected (nothing ran), never unknown. Cancel receipts
-  distinguish queued vs already-dispatched.
-- `ReconcileUnknown`: channel-authorized, evidence-required
-  attestation for still-unknown outcomes — never a replay; decided
-  verdicts refuse; durable row moves with the memory receipt.
-- Repeats (incl. unknowns and reconciled) return the original receipt
-  with exact request-count proofs (0 or 1 provider mutation).
-- Events: future cursors resync via gap+snapshot; transport controls
-  (delete/clear/conn/gap) apply backpressure on a tokio bus instead of
-  dropping; inbound messages carry room generations and stale rooms
-  drop at ingest. Workers are tracked per source (abort on
-  replace/disconnect/logout) and report unexpected exits as offline.
-- Connects serialize per source: concurrent connects cannot stack
-  duplicate loops.
+### Persistence and recovery
 
-## Slice 6 progress (action boundary, earlier)
+- A lifetime kernel `flock` on a persistent anchor (held from before migration
+  to shutdown) prevents a second live owner; a crash releases the lock, not the
+  anchor. `BEGIN IMMEDIATE` serializes racing claims for one ID so at most one
+  executes. Reservation writes a durable `dispatched` row before the in-memory
+  gate transitions: pre-dispatch queued cancellations never dispatch, and on
+  restart unfinished `dispatched` rows recover to outcome-unknown (meaning
+  possibly dispatched, not proof a request left the process).
+- Forward-only v7 repair tombstones legacy ownerless rows; claims also refuse
+  any ownerless row. V8 receipts carry provider/channel authorization context.
+  `ReconcileUnknown` requires channel authorization and evidence, refuses
+  decided outcomes, and never replays. The `reconcile` path commits a
+  transactional unknown-to-terminal update before publishing, keeping concurrent
+  and post-restart attestations consistent.
+- SQLite stays authoritative after memory eviction, without tombstoning.
+  Rotation preserves unknowns. Tombstones have no count cap; expired IDs
+  reject. IDs must be UUIDs. Durability errors annotate returned and cached
+  receipts. Admin commands manage accounts after transactional one-time
+  seeding. The Nix module exposes `databasePath`; credential paths use the
+  unit suffix.
 
-- Queued→dispatched→settled gate lifecycle shared by sends and
-  moderation: atomic dispatch transition, cancel-before prevents
-  execution (zero provider requests, proven), cancel-after annotates
-  the real verdict (proven with a delayed mock).
-- Mutations bind `expected_room` from the snapshot the operator
-  approved; stale rooms reject before any network.
-- Unknown stays Unknown end to end (receipt, row, repeat); rotation
-  preserves unknown rows for reconciliation.
-- Completed repeats return the original receipt unchanged; only
-  in-flight repeats report `Duplicate`.
-- Provider API hosts overridable for mock transports; mock-HTTP
-  lifecycle suite covers confirmed/unknown repeats, stale rooms,
-  both cancel windows, and unified moderation delete.
-- Coordinator moderation intents give every delete/ban full
-  pending→terminal tracking with Intent events.
+### Lifecycle and workers
 
-## Slice 5 progress (persistence ownership, earlier)
-
-- Lifetime kernel lock (`flock` on a never-unlinked anchor, held from
-  before migration to shutdown): a second live owner refuses to boot;
-  a crash releases ownership with no stale file. Verified live: lock
-  anchor created, second boot refused while the first runs.
-- Atomic reservation claims (`BEGIN IMMEDIATE`): connections racing
-  one id serialize, exactly one executes (threaded test).
-- Legacy ownerless rows migrate to tombstones via a forward-only v7
-  repair; the claim path additionally treats any ownerless row as
-  non-executable regardless of stored status.
-- Every admitted command settles through one path; durability
-  failures ride on returned and cached receipts alike.
-- Tombstones retained without count deletion; request ids must be
-  UUIDs.
-- Transactional one-time account seeding.
-- The Nix module declares `databasePath`, resolves credential paths
-  with the unit suffix, and carries an enabled-module evaluation
-  check.
+- Lock order: `acct-op → topo → key → state`. Account
+  refresh/import/logout/upsert/remove serialize per account; connects serialize
+  per source. Revalidate room, binding and session under the topology lock
+  when installing and registering workers. Disconnect during lookup cannot
+  resurrect loops/credentials. Identity changes, removals and logout
+  invalidate sessions/eras; identity-changing upserts park bound sources.
+- Source-ID replacement requires read rights on the old channel and advances
+  the room. Rumble selectors cannot name another channel, and rooms derive from
+  the permitted channel. Confirmations apply only to the admitted room.
+- Future cursors resync with gap and snapshot. Controls (delete/clear/conn/gap)
+  apply backpressure; ingest drops stale-room messages. Workers abort on
+  replace/disconnect/logout and report unexpected exits as offline via
+  `WorkerExited` (preserving terminal `Ended` states, verified by the
+  panic/Ended supervision test).
 
 ## What is NOT done (do not deploy until closed)
 
-1. **Native client cutover.** The desktop app is still standalone: it
-   owns local accounts, subscriptions, and sends. Clients must become
-   thin views over the server protocol (presentation + drafts only),
-   with an explicit offline state when Nomad is unreachable.
-    (Server side implements, but is not yet accepted for rollout:
-    canonical SQLite accounts managed through admin commands,
-    scope-derived session capabilities, durable dispatch markers with
-    restart recovery to outcome-unknown, permission-filtered
-    snapshots/events, authorized
-    connect/disconnect/cancel/send/moderation/reconcile, atomic
-    idempotency with payload digests, canonical connect binding with
-    exact provider ids, boot+room generation binding, shared
-    prepare→dispatch→fire→settle mutation path, restart-safe
-    DB-first reconciliation, topology-serialized lifecycle, supervised
-    workers. Client cutover, live verification, and paced acceptance
-    below still gate any deployment.)
-2. **Public HTTPS ingress decision.** LAN covers the three clients, but
-   Kick webhooks need a provider-reachable endpoint routed to Nomad.
-   Options: existing fleet ingress (preferred — resolve the current
-   Fleetix/Caddy route first) or direct Nomad ingress. Nothing here
-   invents a domain or opens a listener.
-3. **Live verification.** No provider calls have been made from the
-   server path. Verify per provider: receive, operator-authored send,
-   moderation, revocation, Nomad sleep/resume behavior.
+1. **Native client cutover.** Replace standalone accounts, subscriptions and
+   sends with server-backed views. Keep drafts local and show an explicit
+   offline state. (Separately, remote API metadata publishing is still unwired;
+   decide whether it ships with or after central Chat cutover.)
+2. **Public HTTPS ingress.** LAN serves clients, not Kick webhooks. Resolve
+   existing Fleetix/Caddy routing first; otherwise decide on direct Nomad
+   ingress. No domain or listener is provisioned here.
+3. **Live verification.** None recorded for the server path.
+   Verify per provider where supported: receive, operator-authored send,
+   moderation (excluding Rumble), revocation (excluding Kick), and Nomad
+   sleep/resume behavior.
 4. **Paced acceptance.** 100 events/s × 60 s with concurrent metadata
-    editing, measured RSS/queues/latency, three clients sharing one
-    session, screenshots, `.op` update. (Worker exits and panics are
-    now observed with `Ended` preservation; only live-provider behavior
-    and load remain.)
+   editing, measured RSS/queues/latency, three clients sharing one
+   session, screenshots and a `.op` update.
 
 ## Parent (canix) integration — proposal, not applied
 
-Add the project input (pin a reviewed revision, never trunk):
+Canix already pins this input. When ready, bump the pin to a reviewed
+revision, never trunk:
 
 ```nix
 # canix flake inputs
@@ -192,24 +148,33 @@ Clients (Home Manager per user/host):
 ```nix
 services.stream-manager = {
   enable = true;
-  chat.serverUrl = "http://<nomad-lan-or-vpn>:8921";
+  chat.serverUrl = "https://<approved-private-proxy>";
   chat.serverTokenPath = "<client bearer file, e.g. agenix path>";
 };
 ```
 
+Nomad binds `127.0.0.1:8921` here (no built-in TLS). Point remote clients at an
+HTTPS private proxy, or reserve plain HTTP for a local loopback tunnel endpoint;
+never send bearer tokens over raw cross-host HTTP.
+
 Secrets (agenix, per consumer): runtime token key (Nomad only),
 Kick app secret (Nomad only), per-client bearer tokens (each client),
-Rumble API URL + relay bearer (Nomad only). Generate client tokens
-with `stream-manager-server --gen-token`; store only hashes in Nix.
+Rumble API URL + relay bearer (Nomad only). The server matches one hash per
+operator entry, so independent client revocation requires a separate operator
+entry and token per client (clients sharing an entry are revoked together). Run
+`stream-manager-server --gen-token` for each entry; it prints the plaintext
+token and its hash—store only hashes in Nix.
 
 ## Rollout order
 
-1. Authorize the release revision; build + publish from Atlas via the
-   approved cache workflow; back up any existing app databases.
-2. Deploy Nomad server with auto-connect off; verify health, auth
-   rejection, permission denials, idempotent duplicates.
+1. Authorize the release revision; build and publish from Atlas via the
+   approved cache workflow. Back up existing app databases.
+2. Start the Nomad server without issuing Connect commands (the server module
+   has no auto-connect option); verify health, auth rejection, permission
+   denials, idempotent duplicates.
 3. Install clients (Can on Atlas; Can/Dejana on Nomad; Dejana on Murph);
-   verify Check server and role behavior.
+   verify Check server (`/health`) from each client, and after cutover verify
+   authenticated snapshots and allowed/denied commands for each role.
 4. Resolve public ingress; register Kick webhooks explicitly.
 5. Import provider tokens (admin); connect one source at a time.
 6. Live-verify receive → operator-authored send → moderation, one
@@ -219,7 +184,6 @@ with `stream-manager-server --gen-token`; store only hashes in Nix.
 
 ## Rollback
 
-Disable provider connections and outbound admission, stop/unregister
-affected ingress subscriptions, restore prior package/config
-generations, restore database backups if an older binary cannot read
-the schema. Never replay uncertain actions during recovery.
+Disable connections and outbound admission, then stop/unregister affected
+ingress subscriptions. Restore prior package/config generations and restore
+backups if the older binary can't read the schema. Never replay uncertain actions.

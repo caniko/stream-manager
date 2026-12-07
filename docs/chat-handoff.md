@@ -1,65 +1,59 @@
-# Chat handoff (externally blocked work)
+# Chat handoff
 
-## To go live per provider (operator steps, no secrets here)
+Operators must complete setup before live verification. See
+[`docs/chat-capabilities.md`](chat-capabilities.md) for what each provider supports.
+
+## Operator setup
 
 1. Register one OAuth app per provider (Twitch, Google, Kick) with the
-   loopback redirect `http://127.0.0.1:8912/callback` (or your own port —
-   keep it loopback). Scopes: Twitch `user:read:chat` (+ `user:write:chat`
-   for sending, moderation scopes for moderation); Google
-   `youtube.readonly` (+ `youtube.force-ssl`); Kick `events:subscribe`
-   (+ `chat:write`, moderation scopes).
-2. Put the public client ids in Home Manager
+   loopback redirect `http://127.0.0.1:8912/callback` (or another loopback
+   port). Start with Twitch `user:read:chat`, Google `youtube.readonly`
+   and Kick `events:subscribe`; add `user:write:chat`, `youtube.force-ssl`,
+   `chat:write` or moderation scopes as needed.
+2. Set the public client IDs in Home Manager
    (`services.stream-manager.chat.{twitch,youtube,kick}ClientId`).
-3. Provision the runtime key: 32 random bytes as raw/hex/base64 in a file
-   only the operator can read, referenced by
-   `services.stream-manager.tokenKeyPath`. Without it the token store
-   reports **locked** — there is no plaintext fallback.
-4. Put the Kick app secret in an agenix-provisioned file and reference it
-   via `chat.kickClientSecretPath`. Kick requires it at token exchange.
-5. Rumble: create the Live Stream API URL in the Rumble account settings,
-   save it to a file, reference it via `chat.rumbleApiUrlPath`.
-6. Kick relay (optional): run `kick-chat-relay` behind your reverse proxy
-   with TLS, register the public URL + `chat.message.sent` subscription in
-   the Kick developer portal, and set `chat.kickRelayUrl` plus the bearer
-   file. See `nix/kick-relay.nix` (disabled by default; opens no firewall
-   ports, registers nothing by itself).
+3. Point `services.stream-manager.tokenKeyPath` at an operator-only file
+   with 32 random bytes (raw/hex/base64). No usable key means **locked**,
+   not plaintext.
+4. Provision the Kick token-exchange secret with agenix at `chat.kickClientSecretPath`.
+5. Create the Rumble Live Stream API URL in account settings and point
+   `chat.rumbleApiUrlPath` at the file containing it.
+6. Kick relay (optional): put `kick-chat-relay` behind a TLS proxy, register
+   its public URL and `chat.message.sent` in Kick's developer portal, and set
+   `chat.kickRelayUrl` plus `chat.kickRelayBearerPath`. The `nix/kick-relay.nix`
+   module is disabled by default; it doesn't open firewall ports or subscribe.
 
 ## Deployment posture (central service)
 
-Nomad owns canonical state (`stream-manager-server` +
-`nixosModules.stream-manager-server`); Murph/Atlas/Nomad run clients.
-Can administers, Dejana operates assigned channels. Full rollout order,
-parent-integration snippets, and rollback live in
-`docs/deployment.md`. Still open before any deployment: native client
-cutover (desktop is still standalone), public HTTPS ingress decision,
-live verification, paced acceptance, screenshots, `.op` update.
+Agreed topology (not yet deployed): Nomad owns canonical state
+(`stream-manager-server` + `nixosModules.stream-manager-server`), Murph/Atlas/Nomad
+run clients, Can administers, and Dejana operates assigned channels. Still open
+before any deployment: native client cutover, public HTTPS ingress, live
+verification, paced acceptance, screenshots, and `.op` update (see
+[`docs/deployment.md`](deployment.md) for rollout and rollback).
 
 ## Known limitations to verify live before claiming
 
-- Twitch sender/broadcaster ids resolve at connect via `helix/users`;
-  confirm EventSub subscription creation, keepalive behavior, requested
-  reconnects, and Shared Chat against a real channel. The migration
-  (skip-resubscribe) logic is reasoned, not live-tested.
-- YouTube insert targets the collection endpoint (`.../liveChat/messages?part=snippet`);
-  confirm against a real broadcast.
-- YouTube gRPC `streamList` is documented but not wired; the REST
-  fallback is. Quota behavior under real polls is unmeasured. Explicit
-  broadcast selection needs a plan remote id to match against.
-- Kick cross-channel user sends are refused until a channel directory
-  lookup (needs `channel:read`) resolves target broadcaster ids.
-- Kick ban/timeout and moderation-event subscriptions are planned, not
-  wired. YouTube bans are planned, not wired. Rumble send/moderation has
-  no verified endpoint.
-- No live verification has been performed for any provider (no
-  credentials existed in this environment).
+No provider has live verification recorded.
+
+- **Twitch:** Check sender/broadcaster resolution via `helix/users`,
+  EventSub subscriptions, keepalive, reconnect migration without
+  resubscribing, and Shared Chat.
+- **YouTube:** Verify the collection endpoint (`.../liveChat/messages?part=snippet`),
+  explicit broadcast selection by plan remote ID, and REST quota.
+  gRPC `streamList` and bans are not wired.
+- **Kick:** Cross-channel sends refuse until a channel directory lookup
+  (needing `channel:read` plus target broadcaster ID resolution) is implemented.
+  Planned ban/timeout and moderation-event subscriptions are not wired.
+- **Rumble:** No verified send/moderation endpoint.
 
 ## Suggested next measurements
 
-- Real-poll YouTube quota use over a 1-hour live broadcast.
-- Relay latency/throughput under a busy Kick channel.
-- Paced 60-second UI workload (the current probe is an unpaced
-  coordinator loop: 6,000 events, no rendering, no RSS measurement).
-- Screenshot review of the Chat tab on a real display (only
-  virtual-display launch has been exercised).
-- Detached window: both windows mirror one iced `application` view;
-  per-window routing needs a framework-level change if wanted.
+- Measure YouTube REST quota over a 1-hour live broadcast and relay
+  latency/throughput in a busy Kick channel.
+- Measure a paced 60-second UI workload. The unpaced 6,000-event probe
+  measured neither rendering nor RSS.
+- Review real-display Chat screenshots (only virtual-display launch has been
+  exercised) and update the `.op` design.
+- The detached window mirrors the same iced `application` view; per-window
+  routing needs separate per-window view routing.
