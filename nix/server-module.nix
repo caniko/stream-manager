@@ -4,7 +4,8 @@
   pkgs,
   ...
 }:
-with lib; let
+with lib;
+let
   cfg = config.services.stream-manager-server;
   svc = "stream-manager-server";
   cred = name: "sm-${name}";
