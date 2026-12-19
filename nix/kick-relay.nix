@@ -4,7 +4,8 @@
   pkgs,
   ...
 }:
-with lib; let
+with lib;
+let
   cfg = config.services.kick-chat-relay;
 in {
   options.services.kick-chat-relay = {
